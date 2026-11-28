@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from "react";
+import { supabase } from "./supabaseClient.js";
 import {
   Leaf, LayoutDashboard, ScanLine, BookOpen, MapPin, ClipboardList,
   Recycle, Gift, BarChart3, MessageCircle, Settings, Bell, Search,
@@ -53,21 +54,78 @@ function App() {
   const [scanResult, setScanResult] = useState(false);
   const [reportText, setReportText] = useState("");
   const [reportArea, setReportArea] = useState("");
+  const [reportImage, setReportImage] = useState(null);
   const [chat, setChat] = useState([{from:"bot", text:"Hi! I’m Eco Assistant. Ask me how to sort or dispose of a waste item."}]);
   const [chatInput, setChatInput] = useState("");
   const [search, setSearch] = useState("");
 
   const pageTitle = active;
   const notify = (msg) => { setNotice(msg); window.setTimeout(() => setNotice(""), 3000); };
+async function addReport(e) {
+  e.preventDefault();
 
-  function addReport(e) {
-    e.preventDefault();
-    if (!reportText.trim() || !reportArea.trim()) return notify("Please add a description and location.");
-    const id = `ECO-${Math.floor(1100 + Math.random()*800)}`;
-    setReports([{id, type:reportText, area:reportArea, date:"Just now", status:"Pending"}, ...reports]);
-    setReportText(""); setReportArea(""); setActive("Collection Requests");
-    notify("Your report has been added to this preview.");
+  if (!reportText.trim() || !reportArea.trim()) {
+    return notify("Please add a description and location.");
   }
+
+  if (reportImage && reportImage.size > 5 * 1024 * 1024) {
+    return notify("Image must be smaller than 5 MB.");
+  }
+
+  try {
+    let imagePath = null;
+
+    if (reportImage) {
+      const extension = reportImage.name.split(".").pop().toLowerCase();
+      const filePath = `reports/${Date.now()}-${crypto.randomUUID()}.${extension}`;
+
+      const { error: uploadError } = await supabase.storage
+        .from("waste-images")
+        .upload(filePath, reportImage, {
+          contentType: reportImage.type,
+          upsert: false
+        });
+
+      if (uploadError) throw uploadError;
+
+      imagePath = filePath;
+    }
+
+    const { data, error } = await supabase
+      .from("waste_reports")
+      .insert([{
+        category: "Waste issue",
+        description: reportText.trim(),
+        location: reportArea.trim(),
+        image_url: imagePath,
+        status: "Pending"
+      }])
+      .select("id, category, description, location, status, created_at")
+      .single();
+
+    if (error) throw error;
+
+    const newReport = {
+      id: data.id,
+      type: data.description,
+      area: data.location,
+      date: "Just now",
+      status: data.status
+    };
+
+    setReports(prev => [newReport, ...prev]);
+    setReportText("");
+    setReportArea("");
+    setReportImage(null);
+    setActive("Collection Requests");
+
+    notify("Your waste report was submitted successfully!");
+
+  } catch (error) {
+    console.error("Report submission error:", error);
+    notify(error.message || "Report submission failed.");
+  }
+}
 
   function sendChat(e) {
     e.preventDefault();
