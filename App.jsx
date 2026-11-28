@@ -91,27 +91,25 @@ async function addReport(e) {
       imagePath = filePath;
     }
 
-    const { data, error } = await supabase
-      .from("waste_reports")
-      .insert([{
-        category: "Waste issue",
-        description: reportText.trim(),
-        location: reportArea.trim(),
-        image_url: imagePath,
-        status: "Pending"
-      }])
-      .select("id, category, description, location, status, created_at")
-      .single();
+   const { error } = await supabase
+  .from("waste_reports")
+  .insert([{
+    category: "Waste issue",
+    description: reportText.trim(),
+    location: reportArea.trim(),
+    image_url: imagePath,
+    status: "Pending"
+  }]);
 
-    if (error) throw error;
+if (error) throw error;
 
-    const newReport = {
-      id: data.id,
-      type: data.description,
-      area: data.location,
-      date: "Just now",
-      status: data.status
-    };
+const newReport = {
+  id: `ECO-${Date.now()}`,
+  type: reportText.trim(),
+  area: reportArea.trim(),
+  date: "Just now",
+  status: "Pending"
+};
 
     setReports(prev => [newReport, ...prev]);
     setReportText("");
@@ -157,7 +155,7 @@ async function addReport(e) {
         {active==="Overview" && <Overview setActive={setActive} reports={reports}/>}
         {active==="AI Waste Scanner" && <Scanner scanFile={scanFile} setScanFile={setScanFile} scanResult={scanResult} setScanResult={setScanResult} notify={notify}/>}
         {active==="Segregation Guide" && <Guide/>}
-        {active==="Report Waste" && <ReportForm reportText={reportText} setReportText={setReportText} reportArea={reportArea} setReportArea={setReportArea} addReport={addReport}/>}
+        {active==="Report Waste" && <ReportForm reportText={reportText} setReportText={setReportText} reportArea={reportArea} setReportArea={setReportArea} reportImage={reportImage} setReportImage={setReportImage} addReport={addReport}/>}
         {active==="Collection Requests" && <Requests reports={reports}/>}
         {active==="Recycling Centres" && <Centres search={search} setSearch={setSearch} filtered={filteredCentres}/>}
         {active==="Partner Network" && <Partners/>}
@@ -196,7 +194,27 @@ function Scanner({scanFile,setScanFile,scanResult,setScanResult,notify}){
 }
 function CategoryGrid(){return <div className="category-grid">{categories.map(c=><div className="category-card" key={c.name}><div className="category-emoji" style={{background:c.color}}>{c.icon}</div><b>{c.name}</b><span>{c.tip}</span></div>)}</div>}
 function Guide(){return <><PageHeading eyebrow="LEARN TO SORT RIGHT" title="Waste segregation guide" desc="A practical guide to keeping recyclable, organic and special waste separate."/><div className="guide-intro"><div><span className="eyebrow">THE GOLDEN RULE</span><h2>Clean. Dry. Separate.</h2><p>Good segregation starts at home. Keep different materials apart to improve recovery and reduce contamination.</p></div><div className="guide-illustration">🌱</div></div><CategoryGrid/><div className="panel guide-callout"><ShieldCheck/><div><b>Handle special waste with care</b><p>E-waste, batteries, chemicals and medical waste should go to authorised collection channels. Do not mix them with everyday household waste.</p></div></div></>}
-function ReportForm({reportText,setReportText,reportArea,setReportArea,addReport}){return <><PageHeading eyebrow="HELP YOUR COMMUNITY" title="Report a waste issue" desc="Tell the local team what needs attention. Add clear details so the issue can be located."/><div className="form-layout"><form className="panel form-panel" onSubmit={addReport}><h3>Report details</h3><p className="muted">Fields marked with * are required.</p><label>Issue type / description *<textarea value={reportText} onChange={e=>setReportText(e.target.value)} placeholder="e.g. Garbage pile near the community park..." required rows="4"/></label><label>Location / area *<input value={reportArea} onChange={e=>setReportArea(e.target.value)} placeholder="Street, landmark or area name" required/></label><label>Attach an image <span className="optional">(optional preview only)</span><div className="file-field"><ImageIcon/> <span>Choose an image when backend upload is enabled</span></div></label><div className="form-note"><MapPin size={16}/> Please provide an accurate location so the municipal team can find the issue.</div><button className="btn primary" type="submit">Submit report <ArrowRight size={16}/></button></form><div className="panel process-panel"><h3>What happens next?</h3><div className="process-step"><div className="step-no">01</div><div><b>Report received</b><span>Your issue is logged for review.</span></div></div><div className="process-step"><div className="step-no">02</div><div><b>Team assigned</b><span>A municipal team can be assigned.</span></div></div><div className="process-step"><div className="step-no">03</div><div><b>Issue resolved</b><span>Track progress until completion.</span></div></div><div className="preview-warning">This form currently stores entries in temporary page state only. Database submission will be enabled after Supabase setup.</div></div></div></>}
+function ReportForm({reportText,setReportText,reportArea,setReportArea,reportImage,setReportImage,addReport}){return <><PageHeading eyebrow="HELP YOUR COMMUNITY" title="Report a waste issue" desc="Tell the local team what needs attention. Add clear details so the issue can be located."/><div className="form-layout"><form className="panel form-panel" onSubmit={addReport}><h3>Report details</h3><p className="muted">Fields marked with * are required.</p><label>Issue type / description *<textarea value={reportText} onChange={e=>setReportText(e.target.value)} placeholder="e.g. Garbage pile near the community park..." required rows="4"/></label><label>Location / area *<input value={reportArea} onChange={e=>setReportArea(e.target.value)} placeholder="Street, landmark or area name" required/></label><label>
+  Attach an image <span className="optional">(optional · Max 5 MB)</span>
+  <div className="file-field">
+    <ImageIcon/>
+    <span>{reportImage ? reportImage.name : "Choose a waste image"}</span>
+    <input
+      type="file"
+      accept="image/png,image/jpeg,image/webp"
+      onChange={(e) => setReportImage(e.target.files?.[0] || null)}
+    />
+  </div>
+  {reportImage && (
+    <button
+      type="button"
+      className="text-button"
+      onClick={() => setReportImage(null)}
+    >
+      Remove image
+    </button>
+  )}
+</label><div className="form-note"><MapPin size={16}/> Please provide an accurate location so the municipal team can find the issue.</div><button className="btn primary" type="submit">Submit report <ArrowRight size={16}/></button></form><div className="panel process-panel"><h3>What happens next?</h3><div className="process-step"><div className="step-no">01</div><div><b>Report received</b><span>Your issue is logged for review.</span></div></div><div className="process-step"><div className="step-no">02</div><div><b>Team assigned</b><span>A municipal team can be assigned.</span></div></div><div className="process-step"><div className="step-no">03</div><div><b>Issue resolved</b><span>Track progress until completion.</span></div></div><div className="preview-warning">This form currently stores entries in temporary page state only. Database submission will be enabled after Supabase setup.</div></div></div></>}
 function Requests({reports}){return <><PageHeading eyebrow="YOUR ACTIVITY" title="Collection requests & reports" desc="Follow the progress of waste issues submitted from your account." action={<button className="btn primary" onClick={()=>document.querySelector('[data-nav="Report Waste"]')?.click()}>New report <Plus size={16}/></button>}/><div className="stats-grid compact"><Stat icon={ClipboardList} label="Total reports" value={reports.length} delta="In this preview" color="green"/><Stat icon={Clock3} label="Awaiting action" value={reports.filter(r=>r.status!=="Resolved").length} delta="Pending or in review" color="orange"/><Stat icon={CheckCircle2} label="Resolved" value={reports.filter(r=>r.status==="Resolved").length} delta="Marked complete" color="blue"/><Stat icon={Truck} label="Assigned" value={reports.filter(r=>r.status==="Assigned").length} delta="Team allocated" color="purple"/></div><div className="panel"><div className="panel-head"><div><h3>All reports</h3><p>Latest updates appear at the top.</p></div><button className="btn outline small"><Filter size={15}/> Filter</button></div><ReportTable reports={reports}/></div></>}
 function Centres({search,setSearch,filtered}){return <><PageHeading eyebrow="DROP OFF RESPONSIBLY" title="Recycling centre locator" desc="Explore recycling drop-off points and check which materials they accept."/><div className="locator-search"><Search size={18}/><input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search by centre, area or material..."/><button className="btn outline small" onClick={()=>setSearch("")}>Clear</button></div><div className="locator-layout"><div className="centre-list">{filtered.map((c,i)=><div className="panel centre-card" key={c.name}><div className="centre-icon"><Recycle/></div><div className="centre-content"><b>{c.name}</b><span><MapPin size={13}/>{c.area}</span><small>Accepts: {c.accepts}</small><div className="centre-bottom"><span><LocateFixed size={13}/>{c.distance} away · Sample distance</span><button className="text-button" onClick={()=>alert("Map and directions will be connected in a future integration.")}>Directions <ArrowUpRight size={14}/></button></div></div></div>)}{!filtered.length&&<div className="panel empty-state">No centres match your search.</div>}</div><div className="map-placeholder"><div className="map-grid"/><div className="map-pin pin-a"><MapPin/></div><div className="map-pin pin-b"><MapPin/></div><div className="map-pin pin-c"><MapPin/></div><div className="map-center"><MapPinned size={25}/><b>Centre map</b><span>Map integration pending</span></div><div className="map-legend"><span><i/> Recycling centre</span><span><i/> Your area</span></div></div></div><div className="preview-warning wide-warning">Centre names and distances shown here are illustrative preview content, not verified live listings.</div></>}
 function Partners(){return <><PageHeading eyebrow="CIRCULAR ECONOMY NETWORK" title="Partner network" desc="Discover organisations that help recover, reuse and recycle materials."/><div className="partner-hero"><div><span className="eyebrow">WORK TOGETHER FOR A CLEANER PLANET</span><h2>Turn responsible sorting<br/>into real-world impact.</h2><p>Recycling partners can accept sorted material, verify submissions and support community rewards.</p><button className="btn light" onClick={()=>alert("Partner registration will be enabled with Supabase.")}>Become a partner <ArrowRight size={16}/></button></div><div className="partner-graphic">🤝</div></div><div className="partner-grid">{["GreenLoop Materials","ReNew E-Cycle","EarthKind Compost"].map((n,i)=><div className="panel partner-card" key={n}><div className="partner-logo">{["♻️","🔋","🌿"][i]}</div><span className="verified"><CheckCircle2 size={13}/> Sample partner</span><h3>{n}</h3><p>{["Plastic · Paper · Metal","E-Waste · Batteries","Organic · Garden waste"][i]}</p><button className="text-button" onClick={()=>alert("Partner details will be available after backend integration.")}>View details <ArrowUpRight size={14}/></button></div>)}</div></>}
