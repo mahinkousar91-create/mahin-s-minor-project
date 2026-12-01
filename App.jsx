@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { supabase } from "./supabaseClient.js";
 
 import MunicipalDashboard from "./MunicipalDashboard";
@@ -50,11 +50,7 @@ const categories = [
   {name:"Hazardous", color:"#ffe8d7", icon:"⚠️", tip:"Keep batteries, chemicals and medical waste separate."}
 ];
 
-const initialReports = [
-  {id:"ECO-1042", type:"Mixed household waste", area:"Vijay Nagar, Indore", date:"Today, 9:20 AM", status:"Under Review"},
-  {id:"ECO-1038", type:"Plastic waste pile", area:"Scheme 54, Indore", date:"Yesterday, 4:10 PM", status:"Assigned"},
-  {id:"ECO-1021", type:"Overflowing community bin", area:"Palasia, Indore", date:"24 Nov 2026", status:"Resolved"}
-];
+const initialReports = [];
 
 const centres = [
   {name:"CleanLoop Recycling Hub", area:"Vijay Nagar, Indore", accepts:"Plastic · Paper · Metal", distance:"1.8 km"},
@@ -67,7 +63,14 @@ function App() {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [role, setRole] = useState("Citizen");
   const [notice, setNotice] = useState("");
-  const [reports, setReports] = useState(initialReports);
+  const [reports, setReports] = useState(() => {
+    try { return JSON.parse(localStorage.getItem("ecosort_citizen_reports") || "[]"); }
+    catch { return initialReports; }
+  });
+
+  useEffect(() => {
+    localStorage.setItem("ecosort_citizen_reports", JSON.stringify(reports));
+  }, [reports]);
   const [scanFile, setScanFile] = useState(null);
   const [scanResult, setScanResult] = useState(false);
   const [reportText, setReportText] = useState("");
@@ -150,23 +153,20 @@ function App() {
     }
   }
 
-  function sendChat(e) {
+  async function sendChat(e) {
     e.preventDefault();
-
     if (!chatInput.trim()) return;
-
-    const q = chatInput.trim();
-
-    setChat([
-      ...chat,
-      {from:"user", text:q},
-      {
-        from:"bot",
-        text:"For safe disposal, first identify the material, keep recyclable items clean and dry, and use an authorised collection point for e-waste or hazardous waste. This is a sample assistant response; AI chat will be connected in the backend."
-      }
-    ]);
-
+    const question = chatInput.trim();
+    setChat(prev => [...prev, { from: "user", text: question }, { from: "bot", text: "Thinking..." }]);
     setChatInput("");
+    try {
+      const { data, error } = await supabase.functions.invoke("eco-assistant", { body: { question } });
+      if (error) throw error;
+      setChat(prev => [...prev.slice(0, -1), { from: "bot", text: data?.answer || "I could not generate an answer. Please try again." }]);
+    } catch (error) {
+      const fallback = "I’m having trouble reaching the AI service right now. For safety, keep batteries, chemicals, medicines and e-waste separate and use authorised collection points.";
+      setChat(prev => [...prev.slice(0, -1), { from: "bot", text: `${fallback} (${error.message || "AI service unavailable"})` }]);
+    }
   }
 
   const filteredCentres = useMemo(
@@ -441,7 +441,7 @@ function Overview({setActive,reports}) {
       <div className="section-title-row">
         <div>
           <h2>Your impact at a glance</h2>
-          <p>A snapshot of your activity in this preview.</p>
+          <p>A snapshot of activity in this browser session.</p>
         </div>
         <span className="period-pill">All time <ChevronRight size={14}/></span>
       </div>
@@ -546,116 +546,70 @@ function Status({status}) {
 
 function Scanner({scanFile,setScanFile,scanResult,setScanResult,notify}) {
   const [preview,setPreview] = useState("");
+  const [loading,setLoading] = useState(false);
+  const [result,setResult] = useState(null);
+  const [error,setError] = useState("");
 
   function choose(e) {
     const f = e.target.files?.[0];
     if (!f) return;
-
+    if (!f.type.startsWith("image/")) return setError("Please select an image file.");
+    if (f.size > 5 * 1024 * 1024) return setError("Image must be smaller than 5 MB.");
     setScanFile(f);
     setPreview(URL.createObjectURL(f));
-    setScanResult(false);
+    setScanResult(false); setResult(null); setError("");
+  }
+
+  async function analyse() {
+    if (!scanFile) return;
+    setLoading(true); setError(""); setResult(null);
+    try {
+      const base64 = await new Promise((resolve,reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result).split(",")[1]);
+        reader.onerror = reject;
+        reader.readAsDataURL(scanFile);
+      });
+      const { data, error: invokeError } = await supabase.functions.invoke("classify-waste", {
+        body: { imageBase64: base64, mimeType: scanFile.type }
+      });
+      if (invokeError) throw invokeError;
+      if (!data?.category) throw new Error(data?.error || "No classification returned.");
+      setResult(data); setScanResult(true); notify("Waste image analysed successfully.");
+    } catch (err) {
+      setError(err.message || "Could not analyse image. Check the AI backend setup.");
+    } finally { setLoading(false); }
   }
 
   return (
     <>
-      <PageHeading
-        eyebrow="AI-POWERED IDENTIFICATION"
-        title="AI Waste Scanner"
-        desc="Upload a photo to identify the material and learn how to dispose of it responsibly."
-      />
-
+      <PageHeading eyebrow="AI-POWERED IDENTIFICATION" title="AI Waste Scanner" desc="Upload a photo to identify the material and learn how to dispose of it responsibly."/>
       <div className="scanner-layout">
         <div className="panel scanner-panel">
-          <div className="panel-head">
-            <div>
-              <h3>Upload waste image</h3>
-              <p>Use a clear photo with one main item in focus.</p>
-            </div>
-            <span className="secure-label"><ShieldCheck size={14}/> Private preview</span>
-          </div>
-
+          <div className="panel-head"><div><h3>Upload waste image</h3><p>Use a clear photo with one main item in focus.</p></div><span className="secure-label"><ShieldCheck size={14}/> Secure processing</span></div>
           <label className="upload-zone">
-            {preview
-              ? <img src={preview} alt="Selected waste"/>
-              : <>
-                  <div className="upload-icon"><UploadCloud size={27}/></div>
-                  <b>Drop your image here</b>
-                  <span>or click to browse from your device</span>
-                  <small>PNG, JPG or WEBP · Max 10 MB</small>
-                </>
-            }
+            {preview ? <img src={preview} alt="Selected waste"/> : <><div className="upload-icon"><UploadCloud size={27}/></div><b>Drop your image here</b><span>or click to browse from your device</span><small>PNG, JPG or WEBP · Max 5 MB</small></>}
             <input type="file" accept="image/png,image/jpeg,image/webp" onChange={choose}/>
           </label>
-
           <div className="upload-actions">
-            <button
-              className="btn primary"
-              disabled={!scanFile}
-              onClick={() => {
-                setScanResult(true);
-                notify("Preview only: no AI classification has been run.");
-              }}
-            >
-              <ScanLine size={16}/> Analyse image
-            </button>
-
-            <button
-              className="btn outline"
-              onClick={() => {
-                setScanFile(null);
-                setPreview("");
-                setScanResult(false);
-              }}
-            >
-              Clear
-            </button>
+            <button className="btn primary" disabled={!scanFile || loading} onClick={analyse}><ScanLine size={16}/>{loading ? "Analysing..." : "Analyse image"}</button>
+            <button className="btn outline" onClick={() => {setScanFile(null);setPreview("");setScanResult(false);setResult(null);setError("");}}>Clear</button>
           </div>
-
-          <div className="notice-box">
-            <ShieldCheck size={17}/>
-            <span>
-              <b>Honest preview:</b> AI classification will work after connecting the secure vision API in the backend. This page does not invent a prediction.
-            </span>
-          </div>
+          {error && <div className="preview-warning">{error}</div>}
+          <div className="notice-box"><ShieldCheck size={17}/><span><b>Privacy:</b> Image is sent to the configured Supabase Edge Function for analysis and is not saved as a scan by this feature.</span></div>
         </div>
-
         <div className="panel result-panel">
-          <div className="panel-head">
-            <div>
-              <h3>Analysis result</h3>
-              <p>Your waste identification will appear here.</p>
-            </div>
-            <div className="result-badge">AI SCAN</div>
-          </div>
-
-          {scanResult
-            ? <div className="empty-result">
-                <div className="result-empty-icon"><ImageIcon size={28}/></div>
-                <h3>Backend connection needed</h3>
-                <p>Your image is selected, but the real AI model is not connected yet. Once the backend is configured, this panel will show category, confidence and disposal guidance.</p>
-              </div>
-            : <div className="empty-result">
-                <div className="result-empty-icon"><ScanLine size={28}/></div>
-                <h3>Ready when you are</h3>
-                <p>Upload a waste image to prepare an analysis. The actual prediction feature will be enabled through the backend.</p>
-              </div>
-          }
-
-          <div className="result-foot">
-            <span><Clock3 size={14}/> Usually a few seconds</span>
-            <span><ShieldCheck size={14}/> Secure processing planned</span>
-          </div>
+          <div className="panel-head"><div><h3>Analysis result</h3><p>AI-generated identification and disposal advice.</p></div><div className="result-badge">AI SCAN</div></div>
+          {result ? <div className="empty-result" style={{textAlign:"left"}}>
+            <div className="result-empty-icon"><Recycle size={28}/></div><h3>{result.category}</h3>
+            <p><b>Confidence:</b> {Math.round((result.confidence || 0)*100)}%</p>
+            <p>{result.reasoning}</p><p><b>How to dispose:</b> {result.disposal_guidance}</p>
+            {result.safety_note && <p><b>Safety:</b> {result.safety_note}</p>}
+          </div> : <div className="empty-result"><div className="result-empty-icon"><ScanLine size={28}/></div><h3>{loading ? "Analysing your image..." : "Ready when you are"}</h3><p>{loading ? "The AI model is examining the uploaded item." : "Upload a waste image and select Analyse image to get the classification."}</p></div>}
+          <div className="result-foot"><span><Clock3 size={14}/> Usually a few seconds</span><span><ShieldCheck size={14}/> Secure processing</span></div>
         </div>
       </div>
-
-      <div className="section-title-row">
-        <div>
-          <h2>What can EcoSort identify?</h2>
-          <p>Seven waste categories supported by the project.</p>
-        </div>
-      </div>
-
-      <CategoryGrid/>
+      <div className="section-title-row"><div><h2>What can EcoSort identify?</h2><p>Seven waste categories supported by the project.</p></div></div><CategoryGrid/>
     </>
   );
 }
@@ -818,7 +772,7 @@ function Requests({reports,setActive}) {
       />
 
       <div className="stats-grid compact">
-        <Stat icon={ClipboardList} label="Total reports" value={reports.length} delta="In this preview" color="green"/>
+        <Stat icon={ClipboardList} label="Total reports" value={reports.length} delta="Reports in this session" color="green"/>
         <Stat icon={Clock3} label="Awaiting action" value={reports.filter(r => r.status !== "Resolved").length} delta="Pending or in review" color="orange"/>
         <Stat icon={CheckCircle2} label="Resolved" value={reports.filter(r => r.status === "Resolved").length} delta="Marked complete" color="blue"/>
         <Stat icon={Truck} label="Assigned" value={reports.filter(r => r.status === "Assigned").length} delta="Team allocated" color="purple"/>

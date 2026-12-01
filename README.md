@@ -1,33 +1,34 @@
-# EcoSort AI – Frontend
+# EcoSort AI
 
-A React + Vite frontend starter for the EcoSort AI smart waste-management project.
+React + Vite waste management prototype with Supabase reports, private image storage, municipal officer role-based dashboard, and Supabase Edge Functions for AI waste classification and Eco Assistant.
 
-## Run locally
-1. Install Node.js (LTS).
-2. Extract this ZIP.
-3. Open a terminal in this folder.
-4. Run:
-   ```bash
-   npm install
-   npm run dev
-   ```
-5. Open the local URL printed by Vite (usually http://localhost:5173).
+## Frontend setup
 
-## Build for deployment
+1. Copy `.env.example` to `.env` for local development and fill in the Supabase Project URL and publishable/anon key.
+2. Run `npm install`.
+3. Run `npm run dev`.
+4. Build check: `npm run build`.
+
+On Vercel, add `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` under Project Settings > Environment Variables, then redeploy.
+
+## Supabase setup
+
+1. Run `supabase/setup.sql` in Supabase SQL Editor.
+2. Create a Municipal Officer in Authentication > Users. Copy its Auth UID and run the final profile INSERT statement documented at the bottom of `supabase/setup.sql` after replacing the placeholder.
+3. Add `OPENAI_API_KEY` under Supabase Project Settings > Edge Functions > Secrets (or Function Secrets).
+4. Deploy both functions from the project root with Supabase CLI:
+
 ```bash
-npm run build
+supabase functions deploy classify-waste
+supabase functions deploy eco-assistant
 ```
-Vite creates the production site in `dist/`.
 
-## Current status
-This is a frontend-first preview. It includes navigation and interactive UI flows, but it does **not** yet have a connected database, real authentication, persistent report storage, live map data, live centre listings, or a real AI model. Demo statistics and sample records are labelled as preview content.
+If deploying through CLI for the first time, link the project with `supabase link --project-ref YOUR_PROJECT_REF` and log in using `supabase login`.
 
-## Planned backend
-Supabase will provide:
-- Authentication and user profiles / roles
-- PostgreSQL tables for reports, scans, partners, rewards and centres
-- Storage for uploaded images
-- Row Level Security policies
-- Edge Functions for secure OpenAI Vision and chatbot calls
+## Features and limitations
 
-Never put a Supabase service-role key or OpenAI secret key in browser-side code.
+- Citizen waste reports are inserted into `waste_reports`; uploaded images are stored in the private `waste-images` bucket.
+- Municipal officers can view reports, open private images through short-lived signed URLs, and update report status.
+- AI Scanner and Eco Assistant require a valid OpenAI API key stored only as a Supabase Edge Function secret.
+- Recycling centre and partner listings, rewards, and some overview cards remain illustrative content. They are not represented as verified live services or real transactions.
+- Citizen-facing report history is currently session-local; public users cannot read all reports. Officer access is restricted by RLS.
