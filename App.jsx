@@ -160,7 +160,9 @@ function App() {
     setChat(prev => [...prev, { from: "user", text: question }, { from: "bot", text: "Thinking..." }]);
     setChatInput("");
     try {
-      const { data, error } = await supabase.functions.invoke("eco-assistant", { body: { question } });
+      const { data, error } = await supabase.functions.invoke("eco-assistant", {
+  body: { message: question }
+});
       if (error) throw error;
       setChat(prev => [...prev.slice(0, -1), { from: "bot", text: data?.answer || "I could not generate an answer. Please try again." }]);
     } catch (error) {
