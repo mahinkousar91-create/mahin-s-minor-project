@@ -1,4 +1,4 @@
-```typescript
+
 import { serve } from "https://deno.land/std@0.224.0/http/server.ts";
 
 const corsHeaders = {
@@ -14,8 +14,8 @@ serve(async (req) => {
   }
 
   if (req.method !== "POST") {
-    return Response.json(
-      { error: "Only POST requests are allowed." },
+    return new Response(
+      JSON.stringify({ error: "Only POST requests allowed." }),
       { status: 405, headers: corsHeaders }
     );
   }
@@ -24,17 +24,17 @@ serve(async (req) => {
     const { message, history = [] } = await req.json();
 
     if (!message || typeof message !== "string" || !message.trim()) {
-      return Response.json(
-        { error: "Please enter a message." },
+      return new Response(
+        JSON.stringify({ error: "Please enter a message." }),
         { status: 400, headers: corsHeaders }
       );
     }
 
-    const apiKey = Deno.env.get("OPENAI_API_KEY");
+    const apiKey = Deno.env.get("GEMINI_API_KEY");
 
     if (!apiKey) {
-      return Response.json(
-        { error: "AI service is not configured." },
+      return new Response(
+        JSON.stringify({ error: "Gemini API key is missing." }),
         { status: 503, headers: corsHeaders }
       );
     }
@@ -49,87 +49,97 @@ serve(async (req) => {
           )
           .slice(-10)
           .map((item) => ({
-            role: item.role,
-            content: item.content.slice(0, 2000),
+            role: item.role === "assistant" ? "model" : "user",
+            parts: [{ text: item.content.slice(0, 2000) }],
           }))
       : [];
 
     const response = await fetch(
-      "https://api.openai.com/v1/chat/completions",
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent",
       {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${apiKey}`,
           "Content-Type": "application/json",
+          "x-goog-api-key": apiKey,
         },
         body: JSON.stringify({
-          model: "gpt-4o-mini",
-          temperature: 0.7,
-          messages: [
-            {
-              role: "system",
-              content: `
-You are Eco Assistant, a friendly AI waste-management assistant
-for EcoSort AI, an Indian smart waste-management platform.
+          system_instruction: {
+            parts: [{
+              text: `You are Eco Assistant, an AI waste management
+              assistant for EcoSort AI in India.
 
-Your responsibilities:
-1. Help users identify and segregate household waste.
-2. Explain how to dispose of plastic, paper, glass, metal,
-   organic, electronic and hazardous waste.
-3. Suggest practical recycling and reuse methods.
-4. Explain composting and sustainable living.
-5. Guide users about responsible waste disposal in India.
-6. Give simple, clear and actionable answers.
+              Help users with:
+              1. Waste identification and segregation.
+              2. Plastic, paper, glass, metal and organic waste.
+              3. Electronic and hazardous waste disposal.
+              4. Recycling and reuse methods.
+              5. Composting and sustainable living.
 
-Rules:
-- Reply in the language used by the user.
-- Keep answers beginner-friendly and concise.
-- Use bullet points when explaining disposal steps.
-- Never claim that a municipal complaint has been submitted.
-- Never invent recycling centre addresses or collection schedules.
-- For hazardous waste, recommend authorized collection facilities.
-- If a question is unrelated to waste management,
-  politely guide the user back to EcoSort AI topics.
-              `,
-            },
+              Rules:
+              - Reply in the language used by the user.
+              - Keep answers simple and beginner-friendly.
+              - Give practical disposal instructions.
+              - Recommend authorised collection for hazardous waste.
+              - Never invent recycling centre addresses or schedules.
+              - Never claim a municipal report was submitted.
+              - Politely redirect unrelated questions to waste management.`
+            }]
+          },
+          contents: [
             ...safeHistory,
             {
               role: "user",
-              content: message.trim().slice(0, 4000),
-            },
+              parts: [{ text: message.trim().slice(0, 4000) }]
+            }
           ],
-        }),
+          generationConfig: {
+            temperature: 0.7,
+            maxOutputTokens: 800
+          }
+        })
       }
     );
 
     const data = await response.json();
 
     if (!response.ok) {
-      console.error("OpenAI API error:", data);
+      console.error("Gemini API error:", data);
 
-      return Response.json(
-        { error: "AI assistant is temporarily unavailable." },
+      return new Response(
+        JSON.stringify({
+          error: "Gemini AI service unavailable. Please try again."
+        }),
         { status: 502, headers: corsHeaders }
       );
     }
 
-    const reply = data.choices?.[0]?.message?.content;
+    const reply =
+      data.candidates?.[0]?.content?.parts
+        ?.map((part) => part.text || "")
+        .join("")
+        .trim();
 
     if (!reply) {
-      throw new Error("Empty AI response.");
+      throw new Error("Gemini returned an empty response.");
     }
 
-    return Response.json(
-      { reply },
-      { headers: corsHeaders }
+    return new Response(
+      JSON.stringify({ reply }),
+      {
+        status: 200,
+        headers: {
+          ...corsHeaders,
+          "Content-Type": "application/json"
+        }
+      }
     );
+
   } catch (error) {
     console.error("Eco Assistant error:", error);
 
-    return Response.json(
-      { error: "Something went wrong. Please try again." },
+    return new Response(
+      JSON.stringify({ error: "Something went wrong. Please try again." }),
       { status: 500, headers: corsHeaders }
     );
   }
 });
-```
