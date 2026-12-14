@@ -1,0 +1,10 @@
+# Supabase CLI configuration. Both AI functions REQUIRE a valid user JWT
+# (the app's anonymous or officer session), which protects your Gemini quota
+# from anonymous internet traffic.
+project_id = "ecosort-ai"
+
+[functions.eco-chat]
+verify_jwt = true
+
+[functions.scan-waste]
+verify_jwt = true

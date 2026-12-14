@@ -1,15 +1,18 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { supabase } from "./supabaseClient.js";
-
-import MunicipalDashboard from "./MunicipalDashboard";
+import MunicipalDashboard from "./MunicipalDashboard.jsx";
+import {
+  MAX_HISTORY, callFunction, extensionFor, fileToBase64, formatDate,
+  shortId, uuid, validateImage
+} from "./api.js";
 
 import {
   Leaf, LayoutDashboard, ScanLine, BookOpen, MapPin, ClipboardList,
   Recycle, Gift, BarChart3, MessageCircle, Settings, Bell, Search,
-  Menu, X, ArrowUpRight, ArrowRight, UploadCloud, Camera, CheckCircle2,
+  Menu, X, ArrowUpRight, ArrowRight, UploadCloud, CheckCircle2,
   Clock3, MapPinned, Truck, Users, TrendingUp, ShieldCheck, Sparkles,
   Image as ImageIcon, ChevronRight, CircleHelp, LogOut, UserRound,
-  FileText, PackageCheck, LocateFixed, Send, Plus, Filter, Download
+  FileText, LocateFixed, Send, Plus, RefreshCw, AlertTriangle, Loader2
 } from "lucide-react";
 
 const navGroups = [
@@ -50,7 +53,13 @@ const categories = [
   {name:"Hazardous", color:"#ffe8d7", icon:"⚠️", tip:"Keep batteries, chemicals and medical waste separate."}
 ];
 
-const initialReports = [];
+const ISSUE_TYPES = [
+  "Garbage pile",
+  "Overflowing community bin",
+  "Illegal dumping",
+  "Plastic waste",
+  "Other waste issue"
+];
 
 const centres = [
   {name:"CleanLoop Recycling Hub", area:"Vijay Nagar, Indore", accepts:"Plastic · Paper · Metal", distance:"1.8 km"},
@@ -58,116 +67,232 @@ const centres = [
   {name:"Narmada Material Recovery Centre", area:"Palasia, Indore", accepts:"Glass · Plastic · Paper", distance:"4.6 km"}
 ];
 
+const GREETING = "Hi! I’m Eco Assistant. Ask me how to sort or dispose of a waste item.";
+
+// Shared across React StrictMode's double-invoked effects so we never create
+// two anonymous users on first load.
+let sessionPromise = null;
+function ensureCitizenSession() {
+  if (!sessionPromise) {
+    sessionPromise = (async () => {
+      const { data: { session } } = await supabase.auth.getSession();
+      if (session) return session.user;
+      const { data, error } = await supabase.auth.signInAnonymously();
+      if (error) throw error;
+      return data.user;
+    })().catch(err => { sessionPromise = null; throw err; });
+  }
+  return sessionPromise;
+}
+
 function App() {
   const [active, setActive] = useState("Overview");
   const [mobileOpen, setMobileOpen] = useState(false);
   const [role, setRole] = useState("Citizen");
-  const [notice, setNotice] = useState("");
-  const [reports, setReports] = useState(() => {
-    try { return JSON.parse(localStorage.getItem("ecosort_citizen_reports") || "[]"); }
-    catch { return initialReports; }
-  });
+  const [notice, setNotice] = useState(null);
+  const noticeTimer = useRef(null);
 
-  useEffect(() => {
-    localStorage.setItem("ecosort_citizen_reports", JSON.stringify(reports));
-  }, [reports]);
-  const [scanFile, setScanFile] = useState(null);
-  const [scanResult, setScanResult] = useState(false);
+  const [user, setUser] = useState(null);
+  const [authError, setAuthError] = useState("");
+
+  const [reports, setReports] = useState([]);
+  const [reportsLoading, setReportsLoading] = useState(true);
+  const [reportsError, setReportsError] = useState("");
+  const [submitting, setSubmitting] = useState(false);
   const [reportText, setReportText] = useState("");
   const [reportArea, setReportArea] = useState("");
+  const [reportType, setReportType] = useState(ISSUE_TYPES[0]);
   const [reportImage, setReportImage] = useState(null);
-  const [chat, setChat] = useState([
-    {from:"bot", text:"Hi! I’m Eco Assistant. Ask me how to sort or dispose of a waste item."}
-  ]);
+  const [fileKey, setFileKey] = useState(0);
+
+  const [chat, setChat] = useState([{from:"bot", text:GREETING, greeting:true}]);
   const [chatInput, setChatInput] = useState("");
+  const [chatBusy, setChatBusy] = useState(false);
+  const [chatStatus, setChatStatus] = useState("ready");
   const [search, setSearch] = useState("");
 
   const pageTitle = active;
 
-  const notify = (msg) => {
-    setNotice(msg);
-    window.setTimeout(() => setNotice(""), 3000);
-  };
+  const notify = useCallback((msg, kind = "success") => {
+    window.clearTimeout(noticeTimer.current);
+    setNotice({ msg, kind });
+    noticeTimer.current = window.setTimeout(() => setNotice(null), kind === "error" ? 5000 : 3500);
+  }, []);
+
+  // ---- Citizen identity: persistent anonymous Supabase session -------------
+  useEffect(() => {
+    let alive = true;
+    const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (alive && session?.user) setUser(session.user);
+    });
+    ensureCitizenSession()
+      .then(u => { if (alive) { setUser(u); setAuthError(""); } })
+      .catch(err => {
+        if (alive) setAuthError(
+          /anonymous/i.test(err.message || "")
+            ? "Anonymous sign-ins are disabled in Supabase. Enable them under Authentication → Sign In / Providers."
+            : (err.message || "Could not start a secure session.")
+        );
+      });
+    return () => { alive = false; sub.subscription.unsubscribe(); };
+  }, []);
+
+  // ---- Citizen reports: only rows owned by this session (also enforced by RLS)
+  const loadReports = useCallback(async (silent = false) => {
+    if (!user) return;
+    if (!silent) setReportsLoading(true);
+    const { data, error } = await supabase
+      .from("waste_reports")
+      .select("id, category, description, location, status, created_at")
+      .eq("user_id", user.id)
+      .order("created_at", { ascending: false });
+
+    if (error) {
+      setReportsError(error.message);
+    } else {
+      setReportsError("");
+      setReports((data || []).map(r => ({
+        id: r.id,
+        ref: shortId(r.id),
+        category: r.category,
+        type: r.description,
+        area: r.location,
+        date: formatDate(r.created_at),
+        status: r.status
+      })));
+    }
+    setReportsLoading(false);
+  }, [user]);
+
+  // Keep statuses in sync: initial load + realtime + refetch on focus + slow poll
+  useEffect(() => {
+    if (!user) return undefined;
+    loadReports();
+
+    const channel = supabase
+      .channel(`my-reports-${user.id}`)
+      .on("postgres_changes",
+        { event: "*", schema: "public", table: "waste_reports", filter: `user_id=eq.${user.id}` },
+        () => loadReports(true))
+      .subscribe();
+
+    const refresh = () => { if (document.visibilityState === "visible") loadReports(true); };
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    const timer = window.setInterval(refresh, 60_000);
+
+    return () => {
+      supabase.removeChannel(channel);
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+      window.clearInterval(timer);
+    };
+  }, [user, loadReports]);
+
+  function chooseReportImage(file) {
+    if (!file) return setReportImage(null);
+    const problem = validateImage(file);
+    if (problem) {
+      setReportImage(null);
+      setFileKey(k => k + 1);
+      return notify(problem, "error");
+    }
+    setReportImage(file);
+  }
 
   async function addReport(e) {
     e.preventDefault();
+    if (submitting) return;
 
-    if (!reportText.trim() || !reportArea.trim()) {
-      return notify("Please add a description and location.");
+    const description = reportText.trim();
+    const location = reportArea.trim();
+
+    if (description.length < 3 || location.length < 2) {
+      return notify("Please add a description and location.", "error");
+    }
+    if (!user) {
+      return notify("Still starting your secure session — please try again in a moment.", "error");
+    }
+    if (reportImage) {
+      const problem = validateImage(reportImage);
+      if (problem) return notify(problem, "error");
     }
 
-    if (reportImage && reportImage.size > 5 * 1024 * 1024) {
-      return notify("Image must be smaller than 5 MB.");
-    }
+    setSubmitting(true);
+    let uploadedPath = null;
 
     try {
-      let imagePath = null;
+      const id = uuid();
 
       if (reportImage) {
-        const extension = reportImage.name.split(".").pop().toLowerCase();
-        const filePath = `reports/${Date.now()}-${crypto.randomUUID()}.${extension}`;
-
+        // Private bucket; path is "<user id>/<report id>.<ext>" (extension comes from the
+        // verified MIME type, never from the user-supplied filename).
+        const path = `${user.id}/${id}.${extensionFor(reportImage.type)}`;
         const { error: uploadError } = await supabase.storage
           .from("waste-images")
-          .upload(filePath, reportImage, {
-            contentType: reportImage.type,
-            upsert: false
-          });
-
+          .upload(path, reportImage, { contentType: reportImage.type, upsert: false });
         if (uploadError) throw uploadError;
-
-        imagePath = filePath;
+        uploadedPath = path;
       }
 
-      const { error } = await supabase
-        .from("waste_reports")
-        .insert([{
-          category: "Waste issue",
-          description: reportText.trim(),
-          location: reportArea.trim(),
-          image_url: imagePath,
-          status: "Pending"
-        }]);
-
+      const { error } = await supabase.from("waste_reports").insert({
+        id,
+        user_id: user.id,
+        category: reportType,
+        description,
+        location,
+        image_url: uploadedPath, // storage object path, not a public URL
+        status: "Pending"
+      });
       if (error) throw error;
 
-      const newReport = {
-        id: `ECO-${Date.now()}`,
-        type: reportText.trim(),
-        area: reportArea.trim(),
-        date: "Just now",
-        status: "Pending"
-      };
-
-      setReports(prev => [newReport, ...prev]);
       setReportText("");
       setReportArea("");
+      setReportType(ISSUE_TYPES[0]);
       setReportImage(null);
+      setFileKey(k => k + 1); // clears the native file input
+      await loadReports(true);
       setActive("Collection Requests");
-
       notify("Your waste report was submitted successfully!");
-
     } catch (error) {
       console.error("Report submission error:", error);
-      notify(error.message || "Report submission failed.");
+      if (uploadedPath) {
+        // don't leave an orphaned image behind if the DB insert failed
+        await supabase.storage.from("waste-images").remove([uploadedPath]).catch(() => {});
+      }
+      notify(error.message || "Report submission failed. Please try again.", "error");
+    } finally {
+      setSubmitting(false);
     }
   }
 
   async function sendChat(e) {
     e.preventDefault();
-    if (!chatInput.trim()) return;
-    const question = chatInput.trim();
-    setChat(prev => [...prev, { from: "user", text: question }, { from: "bot", text: "Thinking..." }]);
+    const q = chatInput.trim();
+    if (!q || chatBusy) return;
+
+    // last 10 real messages, excluding the static greeting and local error bubbles
+    const history = chat
+      .filter(m => !m.greeting && !m.error)
+      .slice(-MAX_HISTORY)
+      .map(m => ({ role: m.from === "user" ? "user" : "assistant", text: m.text }));
+
+    setChat(c => [...c, { from: "user", text: q }]);
     setChatInput("");
+    setChatBusy(true);
+    setChatStatus("thinking");
+
     try {
-      const { data, error } = await supabase.functions.invoke("eco-assistant", {
-  body: { message: question }
-});
-      if (error) throw error;
-      setChat(prev => [...prev.slice(0, -1), { from: "bot", text: data?.answer || "I could not generate an answer. Please try again." }]);
-    } catch (error) {
-      const fallback = "I’m having trouble reaching the AI service right now. For safety, keep batteries, chemicals, medicines and e-waste separate and use authorised collection points.";
-      setChat(prev => [...prev.slice(0, -1), { from: "bot", text: `${fallback} (${error.message || "AI service unavailable"})` }]);
+      const data = await callFunction(supabase, "eco-chat", { message: q, history });
+      const reply = typeof data?.reply === "string" ? data.reply.trim() : "";
+      if (!reply) throw new Error("The assistant returned an empty answer. Please try again.");
+      setChat(c => [...c, { from: "bot", text: reply }]);
+      setChatStatus("ready");
+    } catch (err) {
+      setChat(c => [...c, { from: "bot", text: err.message || "Something went wrong.", error: true }]);
+      setChatStatus("error");
+    } finally {
+      setChatBusy(false);
     }
   }
 
@@ -255,7 +380,7 @@ function App() {
 
           <button
             className="nav-item"
-            onClick={() => notify("You are viewing a frontend preview.")}
+            onClick={() => notify("Need help? Use the Eco Assistant or contact your municipal office.", "info")}
           >
             <CircleHelp size={18}/>Help & support
           </button>
@@ -263,12 +388,12 @@ function App() {
         </div>
 
         <div className="profile-mini">
-          <div className="avatar">AS</div>
+          <div className="avatar">GC</div>
           <div>
-            <b>Alex Sharma</b>
-            <span>Citizen account · Preview</span>
+            <b>Guest Citizen</b>
+            <span>Private anonymous session</span>
           </div>
-          <button onClick={() => notify("Profile settings will be connected later.")}>
+          <button onClick={() => notify("Accounts with email login are planned for a future release.", "info")}>
             <LogOut size={17}/>
           </button>
         </div>
@@ -303,12 +428,12 @@ function App() {
 
             <button
               className="icon-button"
-              onClick={() => notify("You're all caught up.")}
+              onClick={() => notify("You're all caught up.", "info")}
             >
               <Bell size={18}/><i/>
             </button>
 
-            <div className="top-avatar">AS</div>
+            <div className="top-avatar">GC</div>
 
           </div>
 
@@ -316,23 +441,23 @@ function App() {
 
         <div className="content">
 
+          {authError && (
+            <div className="preview-warning" role="alert" style={{marginTop:0,marginBottom:16}}>
+              {authError}
+            </div>
+          )}
+
           {/* MUNICIPAL OFFICER DASHBOARD */}
           {active === "Municipal Dashboard" && (
             <MunicipalDashboard/>
           )}
 
           {active === "Overview" && (
-            <Overview setActive={setActive} reports={reports}/>
+            <Overview setActive={setActive} reports={reports} loading={reportsLoading}/>
           )}
 
           {active === "AI Waste Scanner" && (
-            <Scanner
-              scanFile={scanFile}
-              setScanFile={setScanFile}
-              scanResult={scanResult}
-              setScanResult={setScanResult}
-              notify={notify}
-            />
+            <Scanner notify={notify}/>
           )}
 
           {active === "Segregation Guide" && <Guide/>}
@@ -343,14 +468,18 @@ function App() {
               setReportText={setReportText}
               reportArea={reportArea}
               setReportArea={setReportArea}
+              reportType={reportType}
+              setReportType={setReportType}
               reportImage={reportImage}
-              setReportImage={setReportImage}
+              chooseReportImage={chooseReportImage}
+              fileKey={fileKey}
+              submitting={submitting}
               addReport={addReport}
             />
           )}
 
           {active === "Collection Requests" && (
-            <Requests reports={reports} setActive={setActive}/>
+            <Requests reports={reports} loading={reportsLoading} error={reportsError} refresh={loadReports} setActive={setActive}/>
           )}
 
           {active === "Recycling Centres" && (
@@ -358,12 +487,13 @@ function App() {
               search={search}
               setSearch={setSearch}
               filtered={filteredCentres}
+              notify={notify}
             />
           )}
 
-          {active === "Partner Network" && <Partners/>}
+          {active === "Partner Network" && <Partners notify={notify}/>}
 
-          {active === "Rewards & Coupons" && <Rewards/>}
+          {active === "Rewards & Coupons" && <Rewards notify={notify}/>}
 
           {active === "Sustainability" && <Sustainability/>}
 
@@ -373,6 +503,8 @@ function App() {
               chatInput={chatInput}
               setChatInput={setChatInput}
               sendChat={sendChat}
+              chatBusy={chatBusy}
+              chatStatus={chatStatus}
             />
           )}
 
@@ -391,8 +523,8 @@ function App() {
       </main>
 
       {notice && (
-        <div className="toast">
-          <CheckCircle2 size={18}/>{notice}
+        <div className={`toast ${notice.kind}`} role="status">
+          {notice.kind === "error" ? <AlertTriangle size={18}/> : <CheckCircle2 size={18}/>}{notice.msg}
         </div>
       )}
 
@@ -413,7 +545,7 @@ function PageHeading({eyebrow,title,desc,action}) {
   );
 }
 
-function Overview({setActive,reports}) {
+function Overview({setActive,reports,loading}) {
   return (
     <>
       <div className="welcome-banner">
@@ -443,16 +575,16 @@ function Overview({setActive,reports}) {
       <div className="section-title-row">
         <div>
           <h2>Your impact at a glance</h2>
-          <p>A snapshot of activity in this browser session.</p>
+          <p>Your reports are live; other figures are sample values for now.</p>
         </div>
         <span className="period-pill">All time <ChevronRight size={14}/></span>
       </div>
 
       <div className="stats-grid">
-        <Stat icon={Recycle} label="Waste sorted" value="24.6 kg" delta="+12% this month" color="green"/>
-        <Stat icon={ClipboardList} label="Reports submitted" value={reports.length.toString().padStart(2,"0")} delta="1 awaiting review" color="orange"/>
-        <Stat icon={Gift} label="Eco points earned" value="1,240" delta="240 points this month" color="purple"/>
-        <Stat icon={Leaf} label="CO₂ saved" value="8.2 kg" delta="Estimated impact" color="blue"/>
+        <Stat icon={Recycle} label="Waste sorted" value="24.6 kg" delta="Sample value" color="green"/>
+        <Stat icon={ClipboardList} label="Reports submitted" value={reports.length.toString().padStart(2,"0")} delta={`${reports.filter(r => r.status !== "Resolved").length} awaiting action`} color="orange"/>
+        <Stat icon={Gift} label="Eco points earned" value="1,240" delta="Sample value" color="purple"/>
+        <Stat icon={Leaf} label="CO₂ saved" value="8.2 kg" delta="Sample value" color="blue"/>
       </div>
 
       <div className="dashboard-grid">
@@ -466,7 +598,11 @@ function Overview({setActive,reports}) {
               View all <ArrowUpRight size={15}/>
             </button>
           </div>
-          <ReportTable reports={reports.slice(0,3)}/>
+          {loading && !reports.length
+            ? <div className="empty-state">Loading your reports…</div>
+            : !reports.length
+              ? <div className="empty-state">No reports yet. Report a waste issue to start tracking it here.</div>
+              : <ReportTable reports={reports.slice(0,3)}/>}
         </div>
 
         <div className="panel quick-panel">
@@ -528,7 +664,7 @@ function ReportTable({reports}) {
           <div className="report-symbol"><FileText size={17}/></div>
           <div className="report-info">
             <b>{r.type}</b>
-            <span>{r.id} · {r.area}</span>
+            <span>{r.ref} · {r.area}</span>
           </div>
           <div className="report-date">{r.date}</div>
           <Status status={r.status}/>
@@ -546,72 +682,186 @@ function Status({status}) {
   );
 }
 
-function Scanner({scanFile,setScanFile,scanResult,setScanResult,notify}) {
-  const [preview,setPreview] = useState("");
-  const [loading,setLoading] = useState(false);
-  const [result,setResult] = useState(null);
-  const [error,setError] = useState("");
+function Scanner({notify}) {
+  const [file, setFile] = useState(null);
+  const [preview, setPreview] = useState("");
+  const [result, setResult] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const requestId = useRef(0);
+
+  // Create the preview URL from the file and ALWAYS revoke it afterwards (no memory leak)
+  useEffect(() => {
+    if (!file) { setPreview(""); return undefined; }
+    const url = URL.createObjectURL(file);
+    setPreview(url);
+    return () => URL.revokeObjectURL(url);
+  }, [file]);
 
   function choose(e) {
     const f = e.target.files?.[0];
+    e.target.value = ""; // allow re-selecting the same file later
     if (!f) return;
-    if (!f.type.startsWith("image/")) return setError("Please select an image file.");
-    if (f.size > 5 * 1024 * 1024) return setError("Image must be smaller than 5 MB.");
-    setScanFile(f);
-    setPreview(URL.createObjectURL(f));
-    setScanResult(false); setResult(null); setError("");
+    const problem = validateImage(f);
+    if (problem) { setError(problem); return; }
+    requestId.current += 1; // ignore any in-flight result for the previous image
+    setLoading(false);
+    setFile(f);
+    setResult(null);
+    setError("");
+  }
+
+  function clear() {
+    requestId.current += 1;
+    setFile(null);
+    setResult(null);
+    setError("");
+    setLoading(false);
   }
 
   async function analyse() {
-    if (!scanFile) return;
-    setLoading(true); setError(""); setResult(null);
+    if (!file || loading) return;
+    const problem = validateImage(file);
+    if (problem) return setError(problem);
+
+    const myRequest = ++requestId.current;
+    setLoading(true);
+    setError("");
+    setResult(null);
+
     try {
-      const base64 = await new Promise((resolve,reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result).split(",")[1]);
-        reader.onerror = reject;
-        reader.readAsDataURL(scanFile);
-      });
-      const { data, error: invokeError } = await supabase.functions.invoke("classify-waste", {
-        body: { imageBase64: base64, mimeType: scanFile.type }
-      });
-      if (invokeError) throw invokeError;
-      if (!data?.category) throw new Error(data?.error || "No classification returned.");
-      setResult(data); setScanResult(true); notify("Waste image analysed successfully.");
+      const image = await fileToBase64(file);
+      const data = await callFunction(supabase, "scan-waste", { image, mimeType: file.type });
+      if (myRequest !== requestId.current) return;
+      if (!data || typeof data.category !== "string") throw new Error("The scanner returned an unexpected response.");
+      setResult(data);
     } catch (err) {
-      setError(err.message || "Could not analyse image. Check the AI backend setup.");
-    } finally { setLoading(false); }
+      if (myRequest !== requestId.current) return;
+      setError(err.message || "Scan failed. Please try again.");
+    } finally {
+      if (myRequest === requestId.current) setLoading(false);
+    }
   }
+
+  const meta = result && categories.find(c => c.name === result.category);
+  const pct = result ? Math.round((Number(result.confidence) || 0) * 100) : 0;
+  const unclear = result && (!meta || pct < 60);
 
   return (
     <>
-      <PageHeading eyebrow="AI-POWERED IDENTIFICATION" title="AI Waste Scanner" desc="Upload a photo to identify the material and learn how to dispose of it responsibly."/>
+      <PageHeading
+        eyebrow="AI-POWERED IDENTIFICATION"
+        title="AI Waste Scanner"
+        desc="Upload a photo to identify the material and learn how to dispose of it responsibly."
+      />
+
       <div className="scanner-layout">
         <div className="panel scanner-panel">
-          <div className="panel-head"><div><h3>Upload waste image</h3><p>Use a clear photo with one main item in focus.</p></div><span className="secure-label"><ShieldCheck size={14}/> Secure processing</span></div>
-          <label className="upload-zone">
-            {preview ? <img src={preview} alt="Selected waste"/> : <><div className="upload-icon"><UploadCloud size={27}/></div><b>Drop your image here</b><span>or click to browse from your device</span><small>PNG, JPG or WEBP · Max 5 MB</small></>}
-            <input type="file" accept="image/png,image/jpeg,image/webp" onChange={choose}/>
-          </label>
-          <div className="upload-actions">
-            <button className="btn primary" disabled={!scanFile || loading} onClick={analyse}><ScanLine size={16}/>{loading ? "Analysing..." : "Analyse image"}</button>
-            <button className="btn outline" onClick={() => {setScanFile(null);setPreview("");setScanResult(false);setResult(null);setError("");}}>Clear</button>
+          <div className="panel-head">
+            <div>
+              <h3>Upload waste image</h3>
+              <p>Use a clear photo with one main item in focus.</p>
+            </div>
+            <span className="secure-label"><ShieldCheck size={14}/> Secure scan</span>
           </div>
-          {error && <div className="preview-warning">{error}</div>}
-          <div className="notice-box"><ShieldCheck size={17}/><span><b>Privacy:</b> Image is sent to the configured Supabase Edge Function for analysis and is not saved as a scan by this feature.</span></div>
+
+          <label className="upload-zone">
+            {preview
+              ? <img src={preview} alt="Selected waste"/>
+              : <>
+                  <div className="upload-icon"><UploadCloud size={27}/></div>
+                  <b>Drop your image here</b>
+                  <span>or click to browse from your device</span>
+                  <small>PNG, JPG or WEBP · Max 5 MB</small>
+                </>
+            }
+            <input type="file" accept="image/png,image/jpeg,image/webp" onChange={choose} disabled={loading}/>
+          </label>
+
+          <div className="upload-actions">
+            <button className="btn primary" disabled={!file || loading} onClick={analyse}>
+              {loading ? <><Loader2 size={16} className="spin"/> Analysing…</> : <><ScanLine size={16}/> Analyse image</>}
+            </button>
+            <button className="btn outline" onClick={clear} disabled={loading || (!file && !error)}>Clear</button>
+          </div>
+
+          {error && (
+            <div className="preview-warning" role="alert" style={{marginTop:0,marginBottom:12}}>{error}</div>
+          )}
+
+          <div className="notice-box">
+            <ShieldCheck size={17}/>
+            <span>
+              <b>Good to know:</b> Your image is sent securely to an AI model for analysis and is not saved. AI can make mistakes — double-check batteries, chemicals and medical items with your local authority.
+            </span>
+          </div>
         </div>
+
         <div className="panel result-panel">
-          <div className="panel-head"><div><h3>Analysis result</h3><p>AI-generated identification and disposal advice.</p></div><div className="result-badge">AI SCAN</div></div>
-          {result ? <div className="empty-result" style={{textAlign:"left"}}>
-            <div className="result-empty-icon"><Recycle size={28}/></div><h3>{result.category}</h3>
-            <p><b>Confidence:</b> {Math.round((result.confidence || 0)*100)}%</p>
-            <p>{result.reasoning}</p><p><b>How to dispose:</b> {result.disposal_guidance}</p>
-            {result.safety_note && <p><b>Safety:</b> {result.safety_note}</p>}
-          </div> : <div className="empty-result"><div className="result-empty-icon"><ScanLine size={28}/></div><h3>{loading ? "Analysing your image..." : "Ready when you are"}</h3><p>{loading ? "The AI model is examining the uploaded item." : "Upload a waste image and select Analyse image to get the classification."}</p></div>}
-          <div className="result-foot"><span><Clock3 size={14}/> Usually a few seconds</span><span><ShieldCheck size={14}/> Secure processing</span></div>
+          <div className="panel-head">
+            <div>
+              <h3>Analysis result</h3>
+              <p>Your waste identification will appear here.</p>
+            </div>
+            <div className="result-badge">AI SCAN</div>
+          </div>
+
+          {loading && (
+            <div className="empty-result">
+              <div className="result-empty-icon"><Loader2 size={28} className="spin"/></div>
+              <h3>Analysing your image…</h3>
+              <p>The AI is identifying the material. This usually takes a few seconds.</p>
+            </div>
+          )}
+
+          {!loading && result && (
+            <div className="scan-result">
+              <div className="scan-result-top">
+                <div className="category-emoji" style={{background: meta?.color || "#eef1ee"}}>{meta?.icon || "❔"}</div>
+                <div className="scan-result-title">
+                  <span className="eyebrow">DETECTED CATEGORY</span>
+                  <h3>{result.category}</h3>
+                  <small>{result.identification}</small>
+                </div>
+                <div className="scan-confidence"><b>{pct}%</b><span>confidence</span></div>
+              </div>
+              <div className="confidence-bar"><i style={{width:`${pct}%`}}/></div>
+
+              {unclear && (
+                <div className="preview-warning" style={{marginTop:12}}>
+                  {meta ? "Low confidence — try a clearer, well-lit photo of a single item." : "No clear waste item was detected. Try another photo."}
+                </div>
+              )}
+
+              <div className="scan-section"><b>Why this category</b><p>{result.reasoning}</p></div>
+              <div className="scan-section"><b>How to dispose</b><p>{result.disposal_instructions}</p></div>
+              <div className="scan-section"><b>Recycling guidance</b><p>{result.recycling_guidance}</p></div>
+            </div>
+          )}
+
+          {!loading && !result && (
+            <div className="empty-result">
+              <div className="result-empty-icon"><ScanLine size={28}/></div>
+              <h3>Ready when you are</h3>
+              <p>Upload a waste image and press “Analyse image” to get its category, confidence and disposal guidance.</p>
+            </div>
+          )}
+
+          <div className="result-foot">
+            <span><Clock3 size={14}/> Usually a few seconds</span>
+            <span><ShieldCheck size={14}/> Processed securely on the server</span>
+          </div>
         </div>
       </div>
-      <div className="section-title-row"><div><h2>What can EcoSort identify?</h2><p>Seven waste categories supported by the project.</p></div></div><CategoryGrid/>
+
+      <div className="section-title-row">
+        <div>
+          <h2>What can EcoSort identify?</h2>
+          <p>Seven waste categories supported by the project.</p>
+        </div>
+      </div>
+
+      <CategoryGrid/>
     </>
   );
 }
@@ -661,7 +911,7 @@ function Guide() {
   );
 }
 
-function ReportForm({reportText,setReportText,reportArea,setReportArea,reportImage,setReportImage,addReport}) {
+function ReportForm({reportText,setReportText,reportArea,setReportArea,reportType,setReportType,reportImage,chooseReportImage,fileKey,submitting,addReport}) {
   return (
     <>
       <PageHeading
@@ -676,13 +926,23 @@ function ReportForm({reportText,setReportText,reportArea,setReportArea,reportIma
           <p className="muted">Fields marked with * are required.</p>
 
           <label>
-            Issue type / description *
+            Issue type *
+            <select value={reportType} onChange={e => setReportType(e.target.value)} disabled={submitting}>
+              {ISSUE_TYPES.map(t => <option key={t} value={t}>{t}</option>)}
+            </select>
+          </label>
+
+          <label>
+            Description *
             <textarea
               value={reportText}
               onChange={e => setReportText(e.target.value)}
               placeholder="e.g. Garbage pile near the community park..."
               required
+              minLength={3}
+              maxLength={1000}
               rows="4"
+              disabled={submitting}
             />
           </label>
 
@@ -693,20 +953,25 @@ function ReportForm({reportText,setReportText,reportArea,setReportArea,reportIma
               onChange={e => setReportArea(e.target.value)}
               placeholder="Street, landmark or area name"
               required
+              minLength={2}
+              maxLength={300}
+              disabled={submitting}
             />
           </label>
 
           <label>
-            Attach an image <span className="optional">(optional · Max 5 MB)</span>
+            Attach an image <span className="optional">(optional · JPG, PNG or WEBP · Max 5 MB)</span>
 
             <div className="file-field">
               <ImageIcon/>
               <span>{reportImage ? reportImage.name : "Choose a waste image"}</span>
 
               <input
+                key={fileKey}
                 type="file"
                 accept="image/png,image/jpeg,image/webp"
-                onChange={e => setReportImage(e.target.files?.[0] || null)}
+                onChange={e => chooseReportImage(e.target.files?.[0] || null)}
+                disabled={submitting}
               />
             </div>
 
@@ -714,7 +979,8 @@ function ReportForm({reportText,setReportText,reportArea,setReportArea,reportIma
               <button
                 type="button"
                 className="text-button"
-                onClick={() => setReportImage(null)}
+                disabled={submitting}
+                onClick={() => chooseReportImage(null)}
               >
                 Remove image
               </button>
@@ -723,11 +989,13 @@ function ReportForm({reportText,setReportText,reportArea,setReportArea,reportIma
 
           <div className="form-note">
             <ShieldCheck size={16}/>
-            Your waste report is securely saved in the EcoSort AI database.
+            Your report and photo are stored securely. Only you and municipal officers can see them.
           </div>
 
-          <button className="btn primary" type="submit">
-            Submit report <ArrowRight size={16}/>
+          <button className="btn primary" type="submit" disabled={submitting}>
+            {submitting
+              ? <><Loader2 size={16} className="spin"/> Submitting…</>
+              : <>Submit report <ArrowRight size={16}/></>}
           </button>
         </form>
 
@@ -741,7 +1009,7 @@ function ReportForm({reportText,setReportText,reportArea,setReportArea,reportIma
 
           <div className="process-step">
             <div className="step-no">02</div>
-            <div><b>Team assigned</b><span>A municipal team can be assigned.</span></div>
+            <div><b>Team assigned</b><span>A municipal officer marks it In Progress.</span></div>
           </div>
 
           <div className="process-step">
@@ -751,7 +1019,7 @@ function ReportForm({reportText,setReportText,reportArea,setReportArea,reportIma
 
           <div className="form-note">
             <ShieldCheck size={16}/>
-            Reports are stored in the database and can be managed through the Municipal Officer Portal.
+            Reports are managed by officers through the Municipal Officer Portal.
           </div>
         </div>
       </div>
@@ -759,13 +1027,17 @@ function ReportForm({reportText,setReportText,reportArea,setReportArea,reportIma
   );
 }
 
-function Requests({reports,setActive}) {
+function Requests({reports,loading,error,refresh,setActive}) {
+  const pending = reports.filter(r => r.status === "Pending").length;
+  const inProgress = reports.filter(r => r.status === "In Progress").length;
+  const resolved = reports.filter(r => r.status === "Resolved").length;
+
   return (
     <>
       <PageHeading
         eyebrow="YOUR ACTIVITY"
         title="Collection requests & reports"
-        desc="Follow the progress of waste issues submitted from your account."
+        desc="Follow the progress of waste issues submitted from this device."
         action={
           <button className="btn primary" onClick={() => setActive("Report Waste")}>
             New report <Plus size={16}/>
@@ -774,30 +1046,49 @@ function Requests({reports,setActive}) {
       />
 
       <div className="stats-grid compact">
-        <Stat icon={ClipboardList} label="Total reports" value={reports.length} delta="Reports in this session" color="green"/>
-        <Stat icon={Clock3} label="Awaiting action" value={reports.filter(r => r.status !== "Resolved").length} delta="Pending or in review" color="orange"/>
-        <Stat icon={CheckCircle2} label="Resolved" value={reports.filter(r => r.status === "Resolved").length} delta="Marked complete" color="blue"/>
-        <Stat icon={Truck} label="Assigned" value={reports.filter(r => r.status === "Assigned").length} delta="Team allocated" color="purple"/>
+        <Stat icon={ClipboardList} label="Total reports" value={reports.length} delta="Submitted by you" color="green"/>
+        <Stat icon={Clock3} label="Pending" value={pending} delta="Waiting for an officer" color="orange"/>
+        <Stat icon={Truck} label="In progress" value={inProgress} delta="Team allocated" color="purple"/>
+        <Stat icon={CheckCircle2} label="Resolved" value={resolved} delta="Marked complete" color="blue"/>
       </div>
 
       <div className="panel">
         <div className="panel-head">
           <div>
             <h3>All reports</h3>
-            <p>Latest updates appear at the top.</p>
+            <p>Latest updates appear at the top and refresh automatically.</p>
           </div>
-          <button className="btn outline small">
-            <Filter size={15}/> Filter
+          <button className="btn outline small" onClick={() => refresh()} disabled={loading}>
+            <RefreshCw size={15} className={loading ? "spin" : ""}/> Refresh
           </button>
         </div>
 
-        <ReportTable reports={reports}/>
+        {error
+          ? <div className="preview-warning" role="alert">Could not load your reports: {error}</div>
+          : loading && !reports.length
+            ? <div className="empty-state">Loading your reports…</div>
+            : !reports.length
+              ? (
+                <div className="empty-state">
+                  <b>No reports yet</b>
+                  <p>When you report a waste issue, you can track its status here.</p>
+                  <button className="btn primary small" onClick={() => setActive("Report Waste")}>
+                    Report a waste issue <ArrowRight size={14}/>
+                  </button>
+                </div>
+              )
+              : <ReportTable reports={reports}/>}
+
+        <div className="form-note" style={{marginTop:14}}>
+          <ShieldCheck size={16}/>
+          Reports are linked to this browser’s private session. Clearing your browser data will hide them from this view.
+        </div>
       </div>
     </>
   );
 }
 
-function Centres({search,setSearch,filtered}) {
+function Centres({search,setSearch,filtered,notify}) {
   return (
     <>
       <PageHeading
@@ -831,7 +1122,7 @@ function Centres({search,setSearch,filtered}) {
                   <span><LocateFixed size={13}/>{c.distance} away · Sample distance</span>
                   <button
                     className="text-button"
-                    onClick={() => alert("Map and directions will be connected in a future integration.")}
+                    onClick={() => notify("Map and directions are coming in a future update.", "info")}
                   >
                     Directions <ArrowUpRight size={14}/>
                   </button>
@@ -871,7 +1162,7 @@ function Centres({search,setSearch,filtered}) {
   );
 }
 
-function Partners() {
+function Partners({notify}) {
   return (
     <>
       <PageHeading
@@ -887,7 +1178,7 @@ function Partners() {
           <p>Recycling partners can accept sorted material, verify submissions and support community rewards.</p>
           <button
             className="btn light"
-            onClick={() => alert("Partner registration will be enabled with Supabase.")}
+            onClick={() => notify("Partner registration is coming soon.", "info")}
           >
             Become a partner <ArrowRight size={16}/>
           </button>
@@ -904,7 +1195,7 @@ function Partners() {
             <p>{["Plastic · Paper · Metal","E-Waste · Batteries","Organic · Garden waste"][i]}</p>
             <button
               className="text-button"
-              onClick={() => alert("Partner details will be available after backend integration.")}
+              onClick={() => notify("Partner details are coming soon.", "info")}
             >
               View details <ArrowUpRight size={14}/>
             </button>
@@ -915,7 +1206,7 @@ function Partners() {
   );
 }
 
-function Rewards() {
+function Rewards({notify}) {
   return (
     <>
       <PageHeading
@@ -958,7 +1249,7 @@ function Rewards() {
             <span>{r.points} points</span>
             <button
               className="btn outline small"
-              onClick={() => alert("Reward redemption will be connected to the backend.")}
+              onClick={() => notify("Reward redemption is coming soon.", "info")}
             >
               Redeem <ArrowRight size={14}/>
             </button>
@@ -1006,7 +1297,20 @@ function Sustainability() {
   );
 }
 
-function Assistant({chat,chatInput,setChatInput,sendChat}) {
+function Assistant({chat,chatInput,setChatInput,sendChat,chatBusy,chatStatus}) {
+  const endRef = useRef(null);
+
+  useEffect(() => {
+    endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, [chat.length, chatBusy]);
+
+  const statusText = {
+    ready: "Ready · Powered by Google Gemini",
+    thinking: "Thinking…",
+    error: "Last request failed · you can try again"
+  }[chatStatus];
+  const dotClass = chatStatus === "error" ? "err" : "ok";
+
   return (
     <>
       <PageHeading
@@ -1021,28 +1325,40 @@ function Assistant({chat,chatInput,setChatInput,sendChat}) {
             <div className="bot-avatar"><Leaf/></div>
             <div>
               <b>Eco Assistant</b>
-              <span><i/> Preview mode · AI integration pending</span>
+              <span><i className={dotClass}/> {statusText}</span>
             </div>
           </div>
 
-          <div className="chat-messages">
+          <div className="chat-messages" aria-live="polite">
             {chat.map((m,i) => (
-              <div className={`chat-message ${m.from}`} key={i}>
+              <div className={`chat-message ${m.from}${m.error ? " error" : ""}`} key={i}>
                 <div className="message-avatar">
-                  {m.from === "bot" ? <Leaf size={15}/> : <UserRound size={15}/>}
+                  {m.from === "bot" ? (m.error ? <AlertTriangle size={15}/> : <Leaf size={15}/>) : <UserRound size={15}/>}
                 </div>
                 <p>{m.text}</p>
               </div>
             ))}
+
+            {chatBusy && (
+              <div className="chat-message bot">
+                <div className="message-avatar"><Leaf size={15}/></div>
+                <p className="typing"><span/><span/><span/></p>
+              </div>
+            )}
+            <div ref={endRef}/>
           </div>
 
           <form className="chat-compose" onSubmit={sendChat}>
             <input
               value={chatInput}
               onChange={e => setChatInput(e.target.value)}
-              placeholder="Ask about a waste item..."
+              placeholder={chatBusy ? "Waiting for the assistant…" : "Ask about a waste item..."}
+              maxLength={1000}
+              disabled={chatBusy}
             />
-            <button className="btn primary" type="submit"><Send size={16}/></button>
+            <button className="btn primary" type="submit" disabled={chatBusy || !chatInput.trim()} aria-label="Send">
+              {chatBusy ? <Loader2 size={16} className="spin"/> : <Send size={16}/>}
+            </button>
           </form>
         </div>
 
@@ -1054,7 +1370,7 @@ function Assistant({chat,chatInput,setChatInput,sendChat}) {
             "What goes in wet waste?",
             "How do I prepare plastic bottles?"
           ].map(q => (
-            <button key={q} onClick={() => setChatInput(q)}>
+            <button key={q} disabled={chatBusy} onClick={() => setChatInput(q)}>
               {q}<ArrowUpRight size={14}/>
             </button>
           ))}

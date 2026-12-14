@@ -1,128 +1,201 @@
-import React, { useEffect, useState } from "react";
-import { supabase } from "./supabaseClient.js";
+import React, { useCallback, useEffect, useState } from "react";
+import { officerSupabase as supabase } from "./supabaseClient.js";
+import { STATUSES, formatDate, shortId } from "./api.js";
+
+// Officer-only portal. Uses its own Supabase client/session (see supabaseClient.js)
+// so signing in/out never disturbs the citizen's anonymous session.
+// Authorisation is enforced by Row Level Security in the database, not by this UI.
+
+async function fetchRole(userId) {
+  const { data, error } = await supabase.from("profiles").select("role").eq("id", userId).maybeSingle();
+  if (error) throw error;
+  return data?.role || null;
+}
 
 export default function MunicipalDashboard() {
-  const [session, setSession] = useState(null);
+  const [checking, setChecking] = useState(true);
+  const [authed, setAuthed] = useState(false);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [reports, setReports] = useState([]);
-  const [loading, setLoading] = useState(false);
-  const [message, setMessage] = useState("");
-  const [resetMode, setResetMode] = useState(false);
-  const [recoveryMode, setRecoveryMode] = useState(false);
-  const [newPassword, setNewPassword] = useState("");
   const [filter, setFilter] = useState("All");
+  const [loading, setLoading] = useState(false);
+  const [busyId, setBusyId] = useState(null);
+  const [message, setMessage] = useState({ type: "", text: "" });
 
-  async function loadReports() {
+  const say = (type, text) => setMessage({ type, text });
+
+  const loadReports = useCallback(async () => {
     setLoading(true);
-    const { data, error } = await supabase.from("waste_reports").select("*").order("created_at", { ascending: false });
-    if (error) setMessage(error.message);
-    else { setReports(data || []); setMessage(""); }
+    const { data, error } = await supabase
+      .from("waste_reports")
+      .select("*")
+      .order("created_at", { ascending: false });
+    if (error) say("error", error.message);
+    else { setReports(data || []); setMessage(m => (m.type === "error" ? { type: "", text: "" } : m)); }
     setLoading(false);
-  }
+  }, []);
 
-  async function verifyOfficer(user) {
-    const { data: profile, error } = await supabase.from("profiles").select("role").eq("id", user.id).single();
-    if (error || profile?.role !== "municipal_officer") {
-      await supabase.auth.signOut();
-      setMessage("Access denied. This account is not assigned the Municipal Officer role.");
-      return false;
-    }
-    setSession({ user });
-    return true;
-  }
+  // Restore an existing officer session on mount (and verify the role server-side).
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const { data } = await supabase.auth.getSession();
+        const user = data.session?.user;
+        if (user && (await fetchRole(user.id)) === "municipal_officer") {
+          if (!cancelled) setAuthed(true);
+        } else if (user) {
+          await supabase.auth.signOut();
+        }
+      } catch { /* not signed in */ }
+      if (!cancelled) setChecking(false);
+    })();
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => { if (authed) loadReports(); }, [authed, loadReports]);
 
   async function login(e) {
-    e.preventDefault(); setLoading(true); setMessage("");
+    e.preventDefault();
+    setLoading(true);
+    say("", "");
     const { data, error } = await supabase.auth.signInWithPassword({ email: email.trim(), password });
-    if (error) setMessage(error.message);
-    else await verifyOfficer(data.user);
+    if (error) { say("error", error.message); setLoading(false); return; }
+
+    try {
+      const role = await fetchRole(data.user.id);
+      if (role !== "municipal_officer") {
+        await supabase.auth.signOut();
+        say("error", "Access denied. A Municipal Officer account is required.");
+        setLoading(false);
+        return;
+      }
+    } catch (err) {
+      await supabase.auth.signOut();
+      say("error", err.message || "Could not verify your role.");
+      setLoading(false);
+      return;
+    }
+    setPassword("");
+    setAuthed(true);
     setLoading(false);
   }
 
-  async function saveNewPassword(e) {
-    e.preventDefault(); setLoading(true); setMessage("");
-    const { error } = await supabase.auth.updateUser({ password: newPassword });
-    if (error) setMessage(error.message);
-    else { setRecoveryMode(false); setResetMode(false); setPassword(""); setMessage("Password updated. You can now log in with your new password."); await supabase.auth.signOut(); }
-    setLoading(false);
-  }
-
-  async function sendReset(e) {
-    e.preventDefault(); setLoading(true); setMessage("");
-    const { error } = await supabase.auth.resetPasswordForEmail(email.trim(), {
-      redirectTo: `${window.location.origin}/`
-    });
-    setMessage(error ? error.message : "Password reset email sent. Check your inbox and spam folder.");
-    setLoading(false);
+  async function logout() {
+    await supabase.auth.signOut();
+    setAuthed(false);
+    setReports([]);
+    say("", "");
   }
 
   async function updateStatus(id, status) {
-    setMessage("");
-    const { error } = await supabase.from("waste_reports").update({ status }).eq("id", id);
-    if (error) setMessage(error.message);
-    else { setMessage("Report status updated."); await loadReports(); }
+    setBusyId(id);
+    // .select() so a silently-blocked update (0 rows, RLS) is detected instead of ignored
+    const { data, error } = await supabase
+      .from("waste_reports").update({ status }).eq("id", id).select().maybeSingle();
+    setBusyId(null);
+    if (error || !data) {
+      say("error", error?.message || "Update was not permitted.");
+      return;
+    }
+    setReports(rs => rs.map(r => (r.id === id ? { ...r, status: data.status, updated_at: data.updated_at } : r)));
+    say("success", `${shortId(id)} marked ${status}.`);
   }
 
   async function viewImage(path) {
     const { data, error } = await supabase.storage.from("waste-images").createSignedUrl(path, 300);
-    if (error) setMessage(error.message);
-    else window.open(data.signedUrl, "_blank", "noopener,noreferrer");
+    if (error) say("error", error.message);
+    else window.open(data.signedUrl, "_blank", "noopener");
   }
 
-  async function logout() {
-    await supabase.auth.signOut(); setSession(null); setReports([]); setPassword("");
+  if (checking) return <div className="panel empty-state">Checking session…</div>;
+
+  if (!authed) {
+    return (
+      <div style={{ maxWidth: 440, margin: "40px auto" }}>
+        <div className="page-heading" style={{ display: "block" }}>
+          <div className="eyebrow">ADMINISTRATION</div>
+          <h1>Municipal Officer Login</h1>
+          <p>Sign in to manage citizen waste reports.</p>
+        </div>
+        <form className="panel form-panel" onSubmit={login}>
+          <label>Officer email
+            <input type="email" value={email} onChange={e => setEmail(e.target.value)} required autoComplete="username" />
+          </label>
+          <label>Password
+            <input type="password" value={password} onChange={e => setPassword(e.target.value)} required autoComplete="current-password" />
+          </label>
+          <button className="btn primary" type="submit" disabled={loading}>
+            {loading ? "Please wait…" : "Login"}
+          </button>
+          {message.text && <div className="preview-warning">{message.text}</div>}
+        </form>
+      </div>
+    );
   }
 
-  useEffect(() => {
-    let mounted = true;
-    supabase.auth.getSession().then(async ({ data }) => {
-      if (mounted && data.session) await verifyOfficer(data.session.user);
-    });
-    const { data: listener } = supabase.auth.onAuthStateChange((event) => {
-      if (event === "PASSWORD_RECOVERY") setRecoveryMode(true);
-    });
-    return () => { mounted = false; listener.subscription.unsubscribe(); };
-  }, []);
+  const counts = STATUSES.reduce((a, s) => ({ ...a, [s]: reports.filter(r => r.status === s).length }), {});
+  const visible = filter === "All" ? reports : reports.filter(r => r.status === filter);
 
-  useEffect(() => { if (session) loadReports(); }, [session]);
-
-  if (!session) return (
-    <div style={{maxWidth:460,margin:"55px auto",padding:28,background:"#fff",border:"1px solid #e5ece5",borderRadius:14,boxShadow:"0 8px 30px rgba(24,55,39,.05)"}}>
-      <div style={{color:"#26724e",fontWeight:800,fontSize:11,letterSpacing:1.3}}>ECOSORT AI · ADMINISTRATION</div>
-      <h2 style={{color:"#203d2d",marginBottom:6}}>{recoveryMode ? "Choose a new password" : resetMode ? "Reset password" : "Municipal Officer Login"}</h2>
-      <p style={{color:"#7c8981",fontSize:13}}>{recoveryMode ? "Enter a new password for your officer account." : resetMode ? "We’ll email you a secure password reset link." : "Sign in to review and manage citizen waste reports."}</p>
-      <form onSubmit={recoveryMode ? saveNewPassword : resetMode ? sendReset : login}>
-        {!recoveryMode && <input type="email" placeholder="Officer email" value={email} onChange={e=>setEmail(e.target.value)} required style={inputStyle}/>}
-        {recoveryMode ? <input type="password" placeholder="New password (at least 8 characters)" value={newPassword} onChange={e=>setNewPassword(e.target.value)} minLength={8} required style={inputStyle}/> : !resetMode && <input type="password" placeholder="Password" value={password} onChange={e=>setPassword(e.target.value)} required style={inputStyle}/>}
-        <button type="submit" disabled={loading} style={buttonStyle}>{loading ? "Please wait…" : recoveryMode ? "Update password" : resetMode ? "Send reset link" : "Login"}</button>
-      </form>
-      {!recoveryMode && <button onClick={()=>{setResetMode(!resetMode);setMessage("");}} style={{border:0,background:"transparent",color:"#26724e",padding:"12px 0",cursor:"pointer",fontSize:12}}>{resetMode ? "Back to login" : "Forgot password?"}</button>}
-      {message && <p role="status" style={{fontSize:12,color:message.toLowerCase().includes("sent") || message.toLowerCase().includes("updated") ?"#26724e":"#b45d42",lineHeight:1.5}}>{message}</p>}
-    </div>
-  );
-
-  const visibleReports = filter === "All" ? reports : reports.filter(r => r.status === filter);
-  const count = status => reports.filter(r => r.status === status).length;
   return (
-    <div style={{padding:"8px 0"}}>
-      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:12,flexWrap:"wrap"}}>
-        <div><div style={{fontSize:10,color:"#6b9b72",fontWeight:800,letterSpacing:1.3}}>ADMINISTRATION</div><h2 style={{margin:"7px 0",color:"#203d2d"}}>Municipal Officer Dashboard</h2><p style={{margin:0,color:"#849087",fontSize:12}}>Review citizen submissions and update collection progress.</p></div>
-        <button onClick={logout} style={buttonStyle}>Logout</button>
+    <>
+      <div className="page-heading">
+        <div>
+          <div className="eyebrow">ADMINISTRATION</div>
+          <h1>Municipal Officer Dashboard</h1>
+          <p>Manage waste collection reports submitted by citizens.</p>
+        </div>
+        <div style={{ display: "flex", gap: 8 }}>
+          <button className="btn outline small" onClick={loadReports} disabled={loading}>{loading ? "Refreshing…" : "Refresh"}</button>
+          <button className="btn outline small" onClick={logout}>Logout</button>
+        </div>
       </div>
-      {message && <p style={{padding:10,background:"#f1f7f1",borderRadius:7,color:"#47724e",fontSize:12}}>{message}</p>}
-      <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(130px,1fr))",gap:12,margin:"22px 0"}}>
-        {[ ["Total reports",reports.length], ["Pending",count("Pending")], ["In Progress",count("In Progress")], ["Resolved",count("Resolved")] ].map(([label,value])=><div key={label} style={{background:"white",border:"1px solid #e8eee8",borderRadius:10,padding:16}}><div style={{fontSize:11,color:"#849087"}}>{label}</div><b style={{fontSize:25,color:"#28583a"}}>{value}</b></div>)}
+
+      {message.text && (
+        <div className={message.type === "error" ? "preview-warning" : "notice-box"} style={{ marginBottom: 14 }}>
+          {message.text}
+        </div>
+      )}
+
+      <div className="officer-filters">
+        {["All", ...STATUSES].map(s => (
+          <button key={s} className={`btn small ${filter === s ? "primary" : "outline"}`} onClick={() => setFilter(s)}>
+            {s} ({s === "All" ? reports.length : counts[s]})
+          </button>
+        ))}
       </div>
-      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:10,marginBottom:12,flexWrap:"wrap"}}><h3 style={{margin:0,color:"#2c4837"}}>Citizen waste reports</h3><div style={{display:"flex",gap:8}}><select value={filter} onChange={e=>setFilter(e.target.value)} style={{padding:9,border:"1px solid #dfe8e0",borderRadius:7}}><option>All</option><option>Pending</option><option>In Progress</option><option>Resolved</option></select><button onClick={loadReports} style={{...buttonStyle,background:"#fff",color:"#26724e",border:"1px solid #dfe8e0"}}>Refresh</button></div></div>
-      {loading ? <p>Loading reports…</p> : visibleReports.length===0 ? <div style={{padding:25,background:"white",borderRadius:10,color:"#849087"}}>No reports found for this filter.</div> : visibleReports.map(report=><article key={report.id} style={{background:"white",border:"1px solid #e8eee8",borderRadius:11,padding:17,marginBottom:12}}>
-        <div style={{display:"flex",justifyContent:"space-between",gap:12,flexWrap:"wrap"}}><b style={{color:"#31533d"}}>{report.category || "Waste issue"}</b><small style={{color:"#849087"}}>{new Date(report.created_at).toLocaleString()}</small></div>
-        <p style={{fontSize:13,color:"#52645a",margin:"9px 0"}}>{report.description}</p><p style={{fontSize:12,color:"#718076",margin:"5px 0"}}><b>Location:</b> {report.location}</p>
-        <div style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap",marginTop:12}}><label style={{fontSize:12,color:"#65766a"}}>Status</label><select value={report.status || "Pending"} onChange={e=>updateStatus(report.id,e.target.value)} style={{padding:8,border:"1px solid #dfe8e0",borderRadius:7}}><option>Pending</option><option>In Progress</option><option>Resolved</option></select>{report.image_url && <button onClick={()=>viewImage(report.image_url)} style={{...buttonStyle,padding:"8px 12px"}}>View attached image</button>}</div>
-      </article>)}
-    </div>
+
+      {loading && !reports.length ? (
+        <div className="panel empty-state">Loading reports…</div>
+      ) : !visible.length ? (
+        <div className="panel empty-state">No waste reports{filter !== "All" ? ` with status “${filter}”` : ""} yet.</div>
+      ) : (
+        visible.map(r => (
+          <div className="panel officer-report" key={r.id}>
+            <div className="officer-report-head">
+              <div>
+                <h3>{r.category}</h3>
+                <small>{shortId(r.id)} · {formatDate(r.created_at)}</small>
+              </div>
+              <span className={`status ${r.status.toLowerCase().replaceAll(" ", "-")}`}>{r.status}</span>
+            </div>
+            <p><b>Description:</b> {r.description}</p>
+            <p><b>Location:</b> {r.location}</p>
+            <div className="officer-report-actions">
+              {r.image_url && (
+                <button className="btn outline small" onClick={() => viewImage(r.image_url)}>View waste image</button>
+              )}
+              <label>
+                Update status
+                <select value={r.status} disabled={busyId === r.id} onChange={e => updateStatus(r.id, e.target.value)}>
+                  {STATUSES.map(s => <option key={s} value={s}>{s}</option>)}
+                </select>
+              </label>
+            </div>
+          </div>
+        ))
+      )}
+    </>
   );
 }
-
-const inputStyle={display:"block",width:"100%",padding:12,margin:"12px 0",border:"1px solid #dfe8e0",borderRadius:7,outlineColor:"#8ab493"};
-const buttonStyle={background:"#216342",color:"white",border:0,borderRadius:7,padding:"10px 15px",fontSize:12,fontWeight:700,cursor:"pointer"};
